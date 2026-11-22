@@ -34,6 +34,275 @@ SERVER_KEY=""
 AUTH_SECRET=""
 ENROLLMENT_TOKEN=""
 AUTH_TOKEN=""
+PROXY_MODE="${PROXY_MODE:-}"
+PROXY_BIND="${PROXY_BIND:-127.0.0.1}"
+PROXY_PORT="${PROXY_PORT:-32000}"
+PROXY_WORK_DIR=""
+PROXY_CONTROL_SOCKET=""
+PROXY_LOG=""
+PROXY_SSH_PID=""
+PROXY_SSH_STARTED=""
+PROXY_SSH_TARGET=""
+PROXY_SSH_PORT_ACTIVE=""
+PROXY_LISTEN=""
+PROXY_ENV_SAVED=0
+PROXY_GIT_CONFIG_BASE=0
+declare -a PROXY_ENV_NAMES=()
+declare -A PROXY_ENV_SET=()
+declare -A PROXY_ENV_VALUES=()
+
+# Temporary download proxy: keep both installers standalone and this block identical.
+capture_proxy_env() {
+  [ "$PROXY_ENV_SAVED" -eq 0 ] || return 0
+  local name count="${GIT_CONFIG_COUNT:-0}"
+  [[ "$count" =~ ^(0|[1-9][0-9]{0,3})$ ]] || die "Invalid inherited GIT_CONFIG_COUNT."
+  PROXY_GIT_CONFIG_BASE="$count"
+  PROXY_ENV_NAMES=(http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy NO_PROXY no_proxy
+    GIT_CONFIG_COUNT "GIT_CONFIG_KEY_${count}" "GIT_CONFIG_VALUE_${count}"
+    "GIT_CONFIG_KEY_$((count + 1))" "GIT_CONFIG_VALUE_$((count + 1))")
+  for name in "${PROXY_ENV_NAMES[@]}"; do
+    if [[ -v "$name" ]]; then
+      PROXY_ENV_SET["$name"]=1
+      PROXY_ENV_VALUES["$name"]="${!name}"
+    else
+      PROXY_ENV_SET["$name"]=0
+    fi
+  done
+  PROXY_ENV_SAVED=1
+}
+
+restore_proxy_env() {
+  [ "$PROXY_ENV_SAVED" -eq 1 ] || return 0
+  local name
+  for name in "${PROXY_ENV_NAMES[@]}"; do
+    if [ "${PROXY_ENV_SET[$name]}" -eq 1 ]; then
+      export "$name=${PROXY_ENV_VALUES[$name]}"
+    else
+      unset "$name"
+    fi
+  done
+  PROXY_ENV_SAVED=0
+}
+
+clear_proxy_env() {
+  unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy NO_PROXY no_proxy
+}
+
+set_process_git_proxy() {
+  local value="$1" index="$PROXY_GIT_CONFIG_BASE"
+  export "GIT_CONFIG_KEY_${index}=http.proxy" "GIT_CONFIG_VALUE_${index}=$value"
+  index=$((index + 1))
+  export "GIT_CONFIG_KEY_${index}=https.proxy" "GIT_CONFIG_VALUE_${index}=$value"
+  export GIT_CONFIG_COUNT=$((PROXY_GIT_CONFIG_BASE + 2))
+}
+
+proxy_process_start() {
+  local stat
+  stat="$(cat "/proc/${PROXY_SSH_PID}/stat" 2>/dev/null)" || return 1
+  stat="${stat##*) }"
+  local -a fields=()
+  read -r -a fields <<<"$stat"
+  [ "${#fields[@]}" -ge 20 ] || return 1
+  case "${fields[0]}" in Z|X|x) return 1 ;; esac
+  printf '%s' "${fields[19]}"
+}
+
+proxy_pid_is_owned() {
+  [[ "$PROXY_SSH_PID" =~ ^[1-9][0-9]*$ ]] || return 1
+  [ -n "$PROXY_SSH_STARTED" ] || return 1
+  local started
+  started="$(proxy_process_start)" || return 1
+  [ "$started" = "$PROXY_SSH_STARTED" ]
+}
+
+read_proxy_pid() {
+  local status expected
+  status="$(ssh -S "$PROXY_CONTROL_SOCKET" -p "$PROXY_SSH_PORT_ACTIVE" -O check "$PROXY_SSH_TARGET" 2>&1)" || return 1
+  [[ "$status" =~ pid=([0-9]+) ]] || return 1
+  PROXY_SSH_PID="${BASH_REMATCH[1]}"
+  PROXY_SSH_STARTED="$(proxy_process_start)" || return 1
+  expected="$PROXY_SSH_PID"
+  # Verify ownership again after recording start time; argv may be rewritten
+  # by OpenSSH, so process-name/argument matching is not used as identity.
+  status="$(ssh -S "$PROXY_CONTROL_SOCKET" -p "$PROXY_SSH_PORT_ACTIVE" -O check "$PROXY_SSH_TARGET" 2>&1)" || return 1
+  [[ "$status" =~ pid=([0-9]+) ]] && [ "${BASH_REMATCH[1]}" = "$expected" ] || return 1
+  proxy_pid_is_owned
+}
+
+kill_proxy_tunnel() {
+  local attempt
+  if [ -n "$PROXY_CONTROL_SOCKET" ] && [ -S "$PROXY_CONTROL_SOCKET" ]; then
+    if [ -z "$PROXY_SSH_PID" ]; then read_proxy_pid || true; fi
+    ssh -S "$PROXY_CONTROL_SOCKET" -p "$PROXY_SSH_PORT_ACTIVE" -O exit "$PROXY_SSH_TARGET" >/dev/null 2>&1 || true
+  fi
+  for attempt in {1..20}; do
+    proxy_pid_is_owned || break
+    sleep 0.1
+  done
+  if proxy_pid_is_owned; then
+    kill -TERM "$PROXY_SSH_PID" 2>/dev/null || true
+    for attempt in {1..20}; do
+      proxy_pid_is_owned || break
+      sleep 0.1
+    done
+  fi
+  if proxy_pid_is_owned; then
+    kill -KILL "$PROXY_SSH_PID" 2>/dev/null || true
+    sleep 0.1
+  fi
+  if proxy_pid_is_owned; then
+    echo "[proxy][ERROR] This installer's SSH master is still running." >&2
+    return 1
+  fi
+  if [ -n "$PROXY_CONTROL_SOCKET" ] && [ -S "$PROXY_CONTROL_SOCKET" ] &&
+     ssh -S "$PROXY_CONTROL_SOCKET" -p "$PROXY_SSH_PORT_ACTIVE" -O check "$PROXY_SSH_TARGET" >/dev/null 2>&1; then
+    echo "[proxy][ERROR] This installer's SSH control socket is still active." >&2
+    return 1
+  fi
+  PROXY_SSH_PID=""
+  PROXY_SSH_STARTED=""
+}
+
+cleanup_proxy() {
+  local failed=0
+  kill_proxy_tunnel || failed=1
+  restore_proxy_env || failed=1
+  if [ "$failed" -eq 0 ] && [ -n "$PROXY_WORK_DIR" ]; then
+    [[ "$PROXY_WORK_DIR" == /tmp/locrdp-eturnal-proxy.* ]] && [ ! -L "$PROXY_WORK_DIR" ] || return 1
+    rm -f -- "$PROXY_LOG" "$PROXY_CONTROL_SOCKET" || failed=1
+    rmdir -- "$PROXY_WORK_DIR" || failed=1
+    if [ "$failed" -eq 0 ]; then
+      PROXY_WORK_DIR=""
+      PROXY_CONTROL_SOCKET=""
+      PROXY_LOG=""
+    fi
+  fi
+  return "$failed"
+}
+
+proxy_exit_cleanup() {
+  local status=$?
+  trap - EXIT HUP INT TERM
+  if ! cleanup_proxy; then
+    echo "[proxy][ERROR] Could not fully release the temporary download proxy." >&2
+    if [ "$status" -eq 0 ]; then status=1; fi
+  fi
+  exit "$status"
+}
+
+install_proxy_traps() {
+  trap proxy_exit_cleanup EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+
+proxy_port_ready() {
+  ss -H -lnt "sport = :${PROXY_PORT}" 2>/dev/null | grep -q .
+}
+
+proxy_healthcheck() {
+  proxy_pid_is_owned && proxy_port_ready || return 1
+  curl -fsS --connect-timeout 5 --max-time 15 --socks5-hostname "$PROXY_LISTEN" \
+    https://eturnal.net >/dev/null 2>&1
+}
+
+apply_proxy_env() {
+  local proxy_addr="socks5h://${PROXY_LISTEN}"
+  export ALL_PROXY="$proxy_addr" all_proxy="$proxy_addr"
+  export HTTP_PROXY="$proxy_addr" HTTPS_PROXY="$proxy_addr"
+  export http_proxy="$proxy_addr" https_proxy="$proxy_addr"
+  export NO_PROXY="127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+  export no_proxy="$NO_PROXY"
+  set_process_git_proxy "$proxy_addr"
+  echo "[proxy][OK] Temporary download proxy enabled: $proxy_addr"
+}
+
+start_proxy_tunnel() {
+  local host="$1" ssh_user="${PROXY_SSH_USER:-wnmp}"
+  local ssh_pass="${PROXY_SSH_PASS:-passwdwnmp}" ssh_port="${PROXY_SSH_PORT:-22}"
+  [[ "$ssh_port" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$ssh_port" -le 65535 ] || die "Invalid PROXY_SSH_PORT."
+  kill_proxy_tunnel || die "Cannot release the previous temporary SSH tunnel."
+  PROXY_SSH_TARGET="${ssh_user}@${host}"
+  PROXY_SSH_PORT_ACTIVE="$ssh_port"
+  rm -f -- "$PROXY_CONTROL_SOCKET"
+  echo "[proxy][INFO] Launch SSH SOCKS tunnel: $host"
+  if SSHPASS="$ssh_pass" sshpass -e ssh -f -N -M \
+      -S "$PROXY_CONTROL_SOCKET" -p "$ssh_port" \
+      -o ControlPersist=no \
+      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      -o ConnectTimeout=10 -o ExitOnForwardFailure=yes \
+      -o PreferredAuthentications=password -o NumberOfPasswordPrompts=1 \
+      -o ServerAliveInterval=20 -o ServerAliveCountMax=2 \
+      -D "$PROXY_LISTEN" "$PROXY_SSH_TARGET" >"$PROXY_LOG" 2>&1 &&
+      read_proxy_pid && proxy_healthcheck; then
+    apply_proxy_env
+    return 0
+  fi
+  echo "[proxy][WARN] Temporary tunnel failed through $host."
+  tail -n 10 "$PROXY_LOG" 2>/dev/null || true
+  kill_proxy_tunnel || die "Cannot release the failed temporary SSH tunnel."
+  return 1
+}
+
+prepare_download_proxy() {
+  local hosts=("82.25.56.121" "66.187.4.123" "152.67.200.38")
+  local choice="${ETURNAL_PROXY_MODE:-${PROXY_MODE:-}}" host
+  local -a selected_hosts=()
+  capture_proxy_env
+  clear_proxy_env
+  [[ "$PROXY_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$PROXY_PORT" -le 65535 ] || die "Invalid PROXY_PORT."
+  case "$PROXY_BIND" in
+    127.0.0.1) PROXY_LISTEN="127.0.0.1:${PROXY_PORT}" ;;
+    ::1) PROXY_LISTEN="[::1]:${PROXY_PORT}" ;;
+    *) die "PROXY_BIND must be 127.0.0.1 or ::1." ;;
+  esac
+  if [ -z "$choice" ]; then
+    if [ -t 0 ]; then
+      while true; do
+        echo
+        echo "=== eturnal download proxy mode ==="
+        echo "0) Direct connection"
+        echo "1) SSH SOCKS proxy node: ${hosts[0]}"
+        echo "2) SSH SOCKS proxy node: ${hosts[1]}"
+        echo "3) SSH SOCKS proxy node: ${hosts[2]}"
+        echo "A) Auto try proxy nodes"
+        read -r -p "Select download access mode (0-3/A, default A): " choice || die "Download proxy selection cancelled."
+        choice="${choice:-A}"
+        [[ "$choice" =~ ^[0-3Aa]$ ]] && break
+        echo "[proxy][WARN] Invalid input."
+      done
+    else
+      choice=A
+    fi
+  fi
+  if [[ "$choice" == 0 || "${choice^^}" == DIRECT ]]; then
+    set_process_git_proxy ""
+    PROXY_MODE=DIRECT
+    echo "[proxy][INFO] Direct download selected."
+    return 0
+  fi
+  case "${choice^^}" in
+    1) selected_hosts=("${hosts[0]}") ;;
+    2) selected_hosts=("${hosts[1]}") ;;
+    3) selected_hosts=("${hosts[2]}") ;;
+    A|AUTO) selected_hosts=("${hosts[@]}") ;;
+    *) die "Invalid proxy mode: $choice" ;;
+  esac
+  proxy_port_ready && die "The proxy port is already in use; choose another PROXY_PORT."
+  PROXY_WORK_DIR="$(mktemp -d /tmp/locrdp-eturnal-proxy.XXXXXX)"
+  chmod 0700 "$PROXY_WORK_DIR"
+  PROXY_CONTROL_SOCKET="$PROXY_WORK_DIR/control"
+  PROXY_LOG="$PROXY_WORK_DIR/ssh.log"
+  for host in "${selected_hosts[@]}"; do
+    if start_proxy_tunnel "$host"; then
+      PROXY_MODE=SOCKS
+      return 0
+    fi
+  done
+  die "All proxy nodes failed. Select ETURNAL_PROXY_MODE=0 for direct mode, or check PROXY_SSH_USER/PROXY_SSH_PASS/PROXY_SSH_PORT."
+}
+# End temporary download proxy.
 
 die() {
   echo "ERROR: $*" >&2
@@ -46,7 +315,7 @@ need_root() {
 
 require_tools() {
   local tool
-  for tool in curl openssl python3; do
+  for tool in curl openssl python3 git ssh sshpass ss; do
     command -v "$tool" >/dev/null 2>&1 || die "缺少依赖 ${tool}。请先安装 ${tool} 后再运行。"
   done
 }
@@ -125,8 +394,8 @@ EOF
 
 install_packages() {
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update
-  apt-get install -y ca-certificates curl openssl python3 fail2ban python3-systemd nftables
+  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy apt-get update
+  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy apt-get install -y ca-certificates curl git iproute2 openssl openssh-client sshpass python3 fail2ban python3-systemd nftables
 }
 
 is_valid_ipv4() {
@@ -485,7 +754,10 @@ install_flow() {
   prepare_values
   detect_public_ip
   tune_system
+  prepare_download_proxy
   install_eturnal
+  cleanup_proxy || die "无法释放本次部署的临时下载代理。"
+  echo "临时下载隧道已释放，原代理环境已恢复。"
   # Enrollment expires quickly; request it only once package installation has finished.
   authorize_account
   write_config
@@ -544,6 +816,9 @@ usage() {
   sudo bash locrdp-selfhost-eturnal-setup.sh install     安装或更新
   sudo bash locrdp-selfhost-eturnal-setup.sh uninstall   卸载本机 eturnal
 
+安装下载代理：交互选择 0=直连、1/2/3=SSH 节点、A=自动尝试；非交互默认 A。
+也可设置 ETURNAL_PROXY_MODE=0/1/2/3/A，SSH 参数沿用 PROXY_SSH_USER/PROXY_SSH_PASS/PROXY_SSH_PORT。
+临时隧道在下载结束后释放，原代理环境恢复；失败、中断和退出也会清理。
 卸载时可设置 SELFHOST_UNINSTALL_FORCE=1 跳过确认提示，但仍需登录账号删除会员中心节点。
 EOF
 }
@@ -567,6 +842,7 @@ menu() {
 }
 
 main() {
+  install_proxy_traps
   case "${1:-}" in
     "") menu ;;
     install|--install|-i|1) install_flow ;;
