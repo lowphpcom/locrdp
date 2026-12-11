@@ -1,6 +1,6 @@
 # locrdp
 
-基于有部分同行无法理解SSH隧道为何物，先提供无隧道版本，脚本里面没有SSH隧道账户密码了。请查阅：locrdp-selfhost-eturnal-setup-NOsshProxy.sh
+基于有部分同行无法理解SSH隧道为何物，现提供无隧道版本，脚本里面没有SSH隧道账户密码了。请查阅：locrdp-selfhost-eturnal-setup-NOsshProxy.sh
 
 
 B站又有同行在搞不清楚原理的情况下，居然发视频开始造谣了。。。。。。。
