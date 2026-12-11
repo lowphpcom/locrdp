@@ -1,5 +1,8 @@
 # locrdp
 
+
+https://www.bilibili.com/video/BV1XwCtzoEPm locRDP反驳同行说自己中继脚本存在问题的言论视频
+
 基于有部分同行无法理解SSH隧道为何物，现提供无隧道版本，脚本里面没有SSH隧道账户密码了。请查阅：locrdp-selfhost-eturnal-setup-NOsshProxy.sh
 
 
