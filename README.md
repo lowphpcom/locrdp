@@ -1,5 +1,7 @@
 # locrdp
 
+82.25.56.121" "66.187.4.123" "152.67.200.38 为官方提供的境外三台部署脚本时提供SSH隧道代理缓解中国大陆用户部署自建中继时，从上游下载 eturnal 源代码速度较慢的问题。下载和安装完成后，脚本会关闭临时代理，再进行会员验证和节点绑定。
+账户wnmp和密码passwdwnmp 你可以验证用SSH软件时无法登录三个IP的。因为只提供了三个隧道下载软件的权限，无任何其他权限。基于有部分同行无法理解SSH隧道为何物，现提供无隧道版本，脚本里面没有SSH隧道账户密码了。请查阅：curl -fsSLO https://www.locrdp.cn/turn/locrdp-selfhost-eturnal-setup-NOsshProxy.sh && sudo bash locrdp-selfhost-eturnal-setup-NOsshProxy.sh
 
 https://www.bilibili.com/video/BV1XwCtzoEPm locRDP反驳同行说自己中继脚本存在问题的言论视频
 
