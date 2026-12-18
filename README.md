@@ -1,8 +1,14 @@
 # locrdp
 
 已追加更新菜单：
+```bash
 sudo bash locrdp-selfhost-eturnal-setup.sh update
+```
+
+```bash
 sudo bash locrdp-selfhost-eturnal-setup-NOsshProxy.sh update
+```
+
 
 docker 版本官方不提供，可自行利用AI固化进入 docker 部署，但如果不是需要中继服务器运行其他软件，不建议固化为docker部署。中继脚本真正运行的是eturnal.net 开源软件。所以请定期检查是否存在新版本，及时更新。AI时代下，固化软件版本是一个危险行为，请熟知。
 
