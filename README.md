@@ -1,4 +1,13 @@
 # locrdp
+
+已追加更新菜单：
+sudo bash locrdp-selfhost-eturnal-setup.sh update
+sudo bash locrdp-selfhost-eturnal-setup-NOsshProxy.sh update
+
+docker 版本官方不提供，可自行利用AI固化进入 docker 部署，但如果不是需要中继服务器运行其他软件，不建议固化为docker部署。中继脚本真正运行的是eturnal.net 开源软件。所以请定期检查是否存在新版本，及时更新。AI时代下，固化软件版本是一个危险行为，请熟知。
+
+
+
 官网下载的自建中继脚本明文内置了一组 SSH 隧道凭据，用于连接 LocRDP 官方提供的三台境外下载代理：82.25.56.121、66.187.4.123、152.67.200.38。这些代理用于缓解中国大陆用户部署自建中继时从上游下载 eturnal 源码较慢的问题。下载和安装完成后，脚本会关闭临时代理，再进行会员验证和节点绑定。
 
 三台代理上的 wnmp 账号仅允许通过 SSH 隧道下载部署所需的软件，交互式 Shell 登录会被拒绝。脚本使用内置凭据自动建立这条隧道。LocRDP 会员账号和密码在脚本中默认留空。 交互安装时由用户输入，密码不回显，通过 HTTPS 提交给 LocRDP 官方 API 验证。安装状态文件只保存自建中继的节点编号。
