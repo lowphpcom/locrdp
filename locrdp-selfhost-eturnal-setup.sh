@@ -813,7 +813,8 @@ usage() {
   cat <<'EOF'
 用法：
   sudo bash locrdp-selfhost-eturnal-setup.sh              进入菜单
-  sudo bash locrdp-selfhost-eturnal-setup.sh install     安装或更新
+  sudo bash locrdp-selfhost-eturnal-setup.sh install     安装或重新绑定
+  sudo bash locrdp-selfhost-eturnal-setup.sh update      仅更新 eturnal，保留配置和绑定
   sudo bash locrdp-selfhost-eturnal-setup.sh uninstall   卸载本机 eturnal
 
 安装下载代理：交互选择 0=直连、1/2/3=SSH 节点、A=自动尝试；非交互默认 A。
@@ -828,17 +829,139 @@ menu() {
   while :; do
     echo
     echo "=== locrdp 自建中继管理 ==="
-    echo "1) 安装/更新 eturnal"
+    echo "1) 安装或重新绑定 eturnal"
     echo "2) 卸载 eturnal"
+    echo "3) 仅更新 eturnal（保留配置和绑定）"
     echo "0) 退出"
-    read -r -p "请选择 [0-2]: " choice || choice="0"
+    read -r -p "请选择 [0-3]: " choice || choice="0"
     case "${choice}" in
       1) install_flow; return ;;
       2) uninstall_flow; return ;;
+      3) update_eturnal; return ;;
       0|"") echo "已退出。"; return 0 ;;
-      *) echo "无效选择，请输入 0、1 或 2。" ;;
+      *) echo "无效选择，请输入 0、1、2 或 3。" ;;
     esac
   done
+}
+
+# Keep this update path standalone for single-file downloads.
+UPDATE_DIR=""
+UPDATE_COMMITTED=0
+UPDATE_OLD=""
+UPDATE_PORT=""
+UPDATE_LISTENERS=""
+UPDATE_UNIT="/etc/systemd/system/eturnal.service"
+
+relay_listeners() {
+  local pid
+  pid="$(systemctl show eturnal -p MainPID --value)" || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  ss -H -lntup "sport = :$UPDATE_PORT" |
+    awk -v owner="pid=$pid," 'index($0,owner) {print $1, $5}' | LC_ALL=C sort
+}
+
+relay_healthy() {
+  local version="$1" result listeners
+  systemctl is-active --quiet eturnal || return 1
+  result="$(timeout 10 /opt/eturnal/bin/eturnalctl eval \
+    "{ok,\"$version\"}=application:get_key(eturnal,vsn),{module,turn}=code:ensure_loaded(turn),ok.")" || return 1
+  [[ "${result//[[:space:]]/}" == ok ]] || return 1
+  listeners="$(relay_listeners)" && [[ "$listeners" == "$UPDATE_LISTENERS" ]]
+}
+
+restore_eturnal() {
+  systemctl stop eturnal || return 1
+  if [[ -d "$UPDATE_DIR/previous" ]]; then
+    if [[ -e /opt/eturnal ]]; then
+      mv -T /opt/eturnal "$UPDATE_DIR/rejected" || return 1
+    fi
+    mv -T "$UPDATE_DIR/previous" /opt/eturnal || return 1
+    cp -a "$UPDATE_DIR/eturnal.service" "$UPDATE_UNIT" || return 1
+    systemctl daemon-reload || return 1
+  fi
+  systemctl reset-failed eturnal || true
+  systemctl start eturnal && relay_healthy "$UPDATE_OLD"
+}
+
+finish_update() {
+  local status=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  cleanup_proxy || status=1
+  if [[ "$UPDATE_COMMITTED" == 0 && -f "$UPDATE_DIR/switching" ]]; then
+    status=1
+    echo "更新未完成，正在恢复旧版 eturnal..." >&2
+    if restore_eturnal; then
+      echo "旧版 $UPDATE_OLD 已恢复，控制接口和监听检查通过。" >&2
+    else
+      echo "自动恢复未通过检查，请立即检查 eturnal。保留现场目录 $UPDATE_DIR" >&2
+      exit 1
+    fi
+  fi
+  rm -rf -- "$UPDATE_DIR"
+  exit "$status"
+}
+
+update_eturnal() {
+  local arch version staged
+  need_root
+  require_debian
+  exec 9>/run/locrdp-eturnal-update.lock
+  flock -n 9 || die "已有 eturnal 更新正在进行。"
+  [[ -x /opt/eturnal/bin/eturnalctl && ! -L /opt/eturnal &&
+     -f "$UPDATE_UNIT" && ! -L "$UPDATE_UNIT" && -s "$CONFIG_FILE" &&
+     -s "$SYSTEMD_DROPIN_FILE" && ! -e "$SYSTEMD_DROPIN_DIR/99-locrdp-throughput.conf" ]] ||
+    die "未找到匹配的中继安装，已取消更新。"
+  if grep -Eq '^[[:space:]]+mod_locrdp_quota:' "$CONFIG_FILE"; then die "不能用自建脚本更新官方中继。"; fi
+  UPDATE_OLD="$(awk 'NR==1 {print $2}' /opt/eturnal/releases/start_erl.data)"
+  [[ "$UPDATE_OLD" =~ ^[0-9]+(\.[0-9]+)+$ ]] || die "无法识别当前版本。"
+  UPDATE_PORT="$(awk '$1=="port:" {print $2}' "$CONFIG_FILE" | sort -u)"
+  [[ "$UPDATE_PORT" =~ ^[0-9]{1,5}$ ]] || die "无法确定原中继监听端口。"
+  UPDATE_LISTENERS="$(relay_listeners)"
+  grep -q '^tcp ' <<< "$UPDATE_LISTENERS" && grep -q '^udp ' <<< "$UPDATE_LISTENERS" &&
+    relay_healthy "$UPDATE_OLD" || die "原中继未通过健康检查，已取消更新。"
+  case "$(uname -m)" in
+    x86_64) arch=x64 ;;
+    aarch64) arch=arm64 ;;
+    *) die "不支持此处理器架构。" ;;
+  esac
+  UPDATE_DIR="$(mktemp -d /opt/.locrdp-eturnal.XXXXXX)"
+  trap finish_update EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  prepare_download_proxy
+  # Read only the release number. Never run the upstream installer over the live tree.
+  curl -fsS --proto '=https' --connect-timeout 10 --max-time 60 https://eturnal.net/install -o "$UPDATE_DIR/install"
+  version="$(sed -nE "s/^rel_vsn='([0-9]+(\\.[0-9]+)+)'$/\\1/p" "$UPDATE_DIR/install")"
+  [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || die "无法识别上游版本。"
+  if [[ "$version" == "$UPDATE_OLD" ]]; then
+    echo "eturnal $version 已是最新版本，无需重启。"
+    return 0
+  fi
+  dpkg --compare-versions "$version" gt "$UPDATE_OLD" || die "拒绝降级 eturnal。"
+  echo "准备更新 eturnal $UPDATE_OLD → $version，切换时会中断现有会话。"
+  curl -fsS --proto '=https' --connect-timeout 10 --max-time 300 \
+    "https://eturnal.net/eturnal-$version-linux-glibc-$arch.tar.gz" -o "$UPDATE_DIR/release.tar.gz"
+  tar --no-same-owner --same-permissions -xzf "$UPDATE_DIR/release.tar.gz" -C "$UPDATE_DIR"
+  staged="$UPDATE_DIR/eturnal"
+  [[ -x "$staged/bin/eturnalctl" && -x "$staged/bin/eturnal" && -s "$staged/etc/systemd/system/eturnal.service" &&
+     "$(awk 'NR==1 {print $2}' "$staged/releases/start_erl.data")" == "$version" ]] ||
+    die "新版安装包结构或版本异常。"
+  chgrp eturnal "$staged/etc/eturnal.yml"
+  cleanup_proxy || die "无法释放临时代理。"
+  cp -a "$UPDATE_UNIT" "$UPDATE_DIR/eturnal.service"
+  relay_healthy "$UPDATE_OLD" || die "原服务状态已变化，取消切换。"
+  touch "$UPDATE_DIR/switching"
+  systemctl stop eturnal
+  mv -T /opt/eturnal "$UPDATE_DIR/previous"
+  mv -T "$staged" /opt/eturnal
+  install -m 0644 /opt/eturnal/etc/systemd/system/eturnal.service "$UPDATE_UNIT"
+  systemctl daemon-reload
+  systemctl start eturnal
+  relay_healthy "$version" || die "新版控制接口、版本或监听检查失败。"
+  UPDATE_COMMITTED=1
+  echo "eturnal 已更新到 $version，原配置和节点登记保持不变。"
 }
 
 main() {
@@ -847,6 +970,7 @@ main() {
     "") menu ;;
     install|--install|-i|1) install_flow ;;
     uninstall|--uninstall|-u|2) uninstall_flow ;;
+    update|upgrade|--update|--upgrade|3) update_eturnal ;;
     help|--help|-h) usage ;;
     *) usage; die "未知操作：${1}" ;;
   esac
